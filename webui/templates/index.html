@@ -258,6 +258,7 @@
                             <p style="color: #999;">请先输入活动ID并查询</p>
                         </div>
                         <input type="hidden" id="presale-ticket-id">
+                        <input type="hidden" id="presale-sell-start-time">
                     </div>
                     <div class="form-group">
                         <label>选择购买人</label>
@@ -1309,14 +1310,19 @@
                 let html = '';
                 tickets.forEach(t => {
                     const price = (t.price / 100).toFixed(2);
-                    html += `<div class="ticket-item" onclick="selectSnipeTicket('${mode}', ${t.id}, '${t.name}')" data-ticket-id="${t.id}"><strong>${t.name}</strong> ${t.square ? `[${t.square}]` : ''} - ${price}元 (余票: ${t.remainder})</div>`;
+                    const startStr = t.sell_start_time ? ` | 开售: ${new Date(t.sell_start_time).toLocaleString('zh-CN', {hour12: false})}` : '';
+                    html += `<div class="ticket-item" onclick="selectSnipeTicket('${mode}', ${t.id}, ${t.sell_start_time || 0})" data-ticket-id="${t.id}" data-sell-start="${t.sell_start_time || 0}"><strong>${t.name}</strong> ${t.square ? `[${t.square}]` : ''} - ${price}元 (余票: ${t.remainder}${startStr})</div>`;
                 });
                 container.innerHTML = html;
             } else container.innerHTML = `<div class="alert alert-error">${result.error}</div>`;
         }
 
-        function selectSnipeTicket(mode, id, name) {
+        function selectSnipeTicket(mode, id, sellStartTime) {
             document.getElementById(`${mode}-ticket-id`).value = id;
+            const sellStartInput = document.getElementById(`${mode}-sell-start-time`);
+            if (sellStartInput) {
+                sellStartInput.value = sellStartTime || 0;
+            }
             document.querySelectorAll(`#${mode}-ticket-list .ticket-item`).forEach(el => el.classList.remove('selected'));
             document.querySelector(`#${mode}-ticket-list .ticket-item[data-ticket-id="${id}"]`).classList.add('selected');
         }
@@ -1456,7 +1462,9 @@
         async function createPresaleProcess() {
             const name = document.getElementById('presale-name').value.trim() || '预售抢票';
             const envFile = document.getElementById('presale-env-select').value;
+            const eventId = document.getElementById('presale-event-id').value.trim();
             const ticketId = document.getElementById('presale-ticket-id').value;
+            const sellStartTime = parseInt(document.getElementById('presale-sell-start-time')?.value) || 0;
             const purchaserIds = document.getElementById('presale-purchaser-ids').value;
             const count = parseInt(document.getElementById('presale-count').value) || 1;
             const delay = parseInt(document.getElementById('presale-delay').value) || 150;
@@ -1474,7 +1482,7 @@
 
             // 合并云湖配置（巨量代理配置改为全局配置，从后端自动获取）
             const yhchatConfig = getYHChatConfig();
-            const processConfig = { env_file: envFile, ticket_id: ticketId, purchaser_ids: purchaserIds, count, delay, burst_delay: burstDelay, time_offset: timeOffset / 1000, debug_mode: debugMode, presale_mode: orderMode, aggressive_mode: aggressiveMode, aggressive_delay: aggressiveDelay, aggressive_count: aggressiveCount, ...yhchatConfig };
+            const processConfig = { env_file: envFile, event_id: eventId, ticket_id: ticketId, sell_start_time: sellStartTime, purchaser_ids: purchaserIds, count, delay, burst_delay: burstDelay, time_offset: timeOffset / 1000, debug_mode: debugMode, presale_mode: orderMode, aggressive_mode: aggressiveMode, aggressive_delay: aggressiveDelay, aggressive_count: aggressiveCount, ...yhchatConfig };
 
             const result = await apiRequest('/api/process/create', { method: 'POST', body: JSON.stringify({ name, mode: 'presale', config: processConfig }) });
             if (result.success) {

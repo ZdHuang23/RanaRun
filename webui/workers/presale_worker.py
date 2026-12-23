@@ -25,19 +25,22 @@ def get_random_delay_ms(base_delay_ms: int, jitter_ms: float = None) -> float:
     return compute_wait_delay_s(delay_ms=float(base_delay_ms), jitter_ms=jitter_ms)
 
 
-def get_ticket_info(session, ticket_id, log_func):
+def get_ticket_info(session, ticket_id, log_func, event_id=None):
     """
-    获取票种详细信息，包括开售时间
+    通过 get_ticket_type_list 获取目标票种详细信息（含准确的 sellStartTime）
     """
     try:
-        from utils.ticket.check import get_ticket_info as _get_ticket_info
-        ticket_data = _get_ticket_info(session, ticket_id, 0.5)
-        if ticket_data and isinstance(ticket_data, dict):
-            # 尝试从result中获取
-            if ticket_data.get("isSuccess") and "result" in ticket_data:
-                return ticket_data["result"]
-            # 或者直接返回
-            return ticket_data
+        if event_id:
+            from utils.ticket.check import get_ticket_type_list
+            ticket_data = get_ticket_type_list(session, str(event_id), 0.2)
+            if ticket_data and isinstance(ticket_data, dict):
+                if "result" in ticket_data and ticket_data.get("isSuccess"):
+                    ticket_list = ticket_data.get("result", {}).get("ticketTypeList", [])
+                else:
+                    ticket_list = ticket_data.get("ticketTypeList", [])
+                for t in ticket_list:
+                    if str(t.get("id")) == str(ticket_id):
+                        return t
         return None
     except Exception as e:
         log_func(f"获取票种信息失败: {e}")
@@ -130,7 +133,9 @@ def presale_worker(config: dict, process_id: str):
         log("会话创建成功")
 
         # 获取配置
+        event_id = config.get("event_id", "")
         ticket_id = config.get("ticket_id")
+        config_sell_start_ms = config.get("sell_start_time", 0) or None
         purchaser_ids = config.get("purchaser_ids", "")
         ticket_count = config.get("count", 1)  # 前端使用count
         delay_ms = config.get("delay", 150)  # 请求完成后的等待时间 delay_ms
@@ -200,12 +205,12 @@ def presale_worker(config: dict, process_id: str):
         # 解析购买者ID
         purchaser_id_list = [pid.strip() for pid in purchaser_ids.split(",") if pid.strip()]
 
-        # 获取票种信息，提取开售时间
+        # 获取票种信息，提取开售时间（优先服务端最新值，失败则使用前端传入的 sell_start_time 兜底）
         log("正在获取票种信息...")
-        ticket_info = get_ticket_info(session, ticket_id, log)
-        sell_start_time_ms = None
+        ticket_info = get_ticket_info(session, ticket_id, log, event_id=event_id)
+        sell_start_time_ms = config_sell_start_ms
         if ticket_info:
-            sell_start_time_ms = ticket_info.get("sellStartTime")
+            sell_start_time_ms = ticket_info.get("sellStartTime") or config_sell_start_ms
             ticket_name = ticket_info.get("ticketName") or ticket_info.get("name", "")
             log(f"票种名称: {ticket_name}")
 

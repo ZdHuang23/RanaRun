@@ -261,8 +261,14 @@ def resale_worker(config: dict, process_id: str):
                 # 正常模式：获取票种信息
                 ticket_data = get_ticket_type_list(session, event_id, refresh_delay)
 
-                if ticket_data and "ticketTypeList" in ticket_data:
-                    ticket_list = ticket_data.get("ticketTypeList", [])
+                ticket_list = None
+                if ticket_data and isinstance(ticket_data, dict):
+                    if "result" in ticket_data and ticket_data.get("isSuccess"):
+                        ticket_list = ticket_data.get("result", {}).get("ticketTypeList")
+                    elif "ticketTypeList" in ticket_data:
+                        ticket_list = ticket_data.get("ticketTypeList")
+
+                if ticket_list is not None:
 
                     # 查找目标票种
                     target_ticket = None
@@ -408,6 +414,11 @@ def resale_worker(config: dict, process_id: str):
                                 log(f"第 {check_count} 次检测，暂无余票")
                     else:
                         log("未找到目标票种")
+                else:
+                    if check_count == 1 or check_count % 5 == 0:
+                        log(f"[警告] 第 {check_count} 次检测获取票种失败（可能请求过快触发403限流或网络超时），退避 3 秒后重试...")
+                    time.sleep(3)
+                    continue
 
                 # 随机延迟
                 actual_delay = refresh_delay + random.uniform(-0.1, 0.1)

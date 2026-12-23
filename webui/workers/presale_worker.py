@@ -14,20 +14,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from utils.env2sess import env_to_request_session
 from utils.ticket.purchase import submit_ticket_order_with_details
 from utils.notification.yhchat import create_notifier_from_config
+from utils.time_sync import compute_wait_delay_s, wait_until_target_time
+from utils.urls import BASE_URL_WEB
 
 
-def get_random_delay_ms(base_delay_ms: int) -> float:
+def get_random_delay_ms(base_delay_ms: int, jitter_ms: float = None) -> float:
     """
-    生成随机延迟（基准延迟 ± 10-50ms）
-    Args:
-        base_delay_ms: 基准延迟（毫秒）
-    Returns:
-        随机延迟（秒）
+    生成无正向偏置的请求后休眠时间（秒），围绕 base_delay_ms 对称波动。
     """
-    random_offset = random.uniform(-0.05, 0.05)
-    ms_delay = random.uniform(0.01, 0.05)
-    actual_delay = (base_delay_ms / 1000) + random_offset + ms_delay
-    return max(0.01, actual_delay)
+    return compute_wait_delay_s(delay_ms=float(base_delay_ms), jitter_ms=jitter_ms)
 
 
 def get_ticket_info(session, ticket_id, log_func):
@@ -49,85 +44,46 @@ def get_ticket_info(session, ticket_id, log_func):
         return None
 
 
-def wait_for_sale_start(sell_start_time_ms, time_offset, log_func, log_file, session=None):
+def wait_for_sale_start(sell_start_time_ms, time_offset, log_func, log_file, session=None, warmup_url=None):
     """
-    等待到开售时间
+    等待到开售时间（连接预热在独立后台线程异步执行，绝不阻塞计时主线程）
     Args:
         sell_start_time_ms: 开售时间（毫秒时间戳）
-        time_offset: 时间偏移（秒，正数表示本地应提前触发）
+        time_offset: 触发偏移（秒，local_fire_ts = sell_start_ts - time_offset）
         log_func: 日志函数
-        log_file: 日志文件路径，用于写入状态标记
-        session: 可选的requests.Session，用于开售前预热HTTPS连接
+        log_file: 日志文件路径
+        session: 可选的 requests.Session，供后台线程异步预热底层连接池
+        warmup_url: 预热目标 URL（默认 BASE_URL_WEB）
     Returns:
-        实际本地开抢时间（秒时间戳，考虑偏移）
+        实际本地触发时间（秒时间戳）
     """
     if not sell_start_time_ms:
         log_func("未获取到开售时间，立即开始抢票")
         return time.time()
 
-    # 转换为秒
-    sell_start_time = sell_start_time_ms / 1000
-
-    # 考虑时间偏移后的本地触发时间（修正符号：server_time - offset）
+    sell_start_time = sell_start_time_ms / 1000.0
     adjusted_sell_start = sell_start_time - time_offset
-
     current_time = time.time()
 
-    # 格式化时间显示（精确到毫秒）
     sell_start_str = datetime.fromtimestamp(sell_start_time).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     adjusted_str = datetime.fromtimestamp(adjusted_sell_start).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
     log_func(f"票种开售时间: {sell_start_str}")
-    log_func(f"本地触发时间(含偏移与安全垫): {adjusted_str}")
+    log_func(f"本地目标触发时间(严守宁晚不早): {adjusted_str}")
 
-    # 如果还没到开售时间，等待
     wait_seconds = adjusted_sell_start - current_time
-    warmed_up = False
-
     if wait_seconds > 0:
-        log_func(f"[状态] 等待中 - 离开售还有 {wait_seconds:.2f} 秒")
-        last_logged_ten = None
-
-        # 分段高精度等待 + 开售前2.5秒预热TLS连接
-        while wait_seconds > 0:
-            if session is not None and not warmed_up and wait_seconds <= 2.5:
-                warmed_up = True
-                try:
-                    from utils.urls import BASE_URL_WEB
-                    session.head(BASE_URL_WEB, timeout=1.5)
-                    log_func("[预热] HTTPS连接预热完成")
-                except Exception as e:
-                    log_func(f"[预热] 连接预热跳过: {e}")
-                current_time = time.time()
-                wait_seconds = adjusted_sell_start - current_time
-                if wait_seconds <= 0:
-                    break
-
-            if wait_seconds > 60:
-                sleep_time = min(30.0, wait_seconds - 30.0)
-            elif wait_seconds > 10:
-                sleep_time = min(5.0, wait_seconds - 5.0)
-            elif wait_seconds > 1:
-                sleep_time = min(0.2, wait_seconds - 0.5)
-            elif wait_seconds > 0.05:
-                sleep_time = 0.01
-            else:
-                sleep_time = 0.001
-
-            time.sleep(max(0.001, sleep_time))
-            current_time = time.time()
-            wait_seconds = adjusted_sell_start - current_time
-
-            # 每10秒输出一次日志
-            if wait_seconds > 1:
-                ten_bucket = int(wait_seconds) // 10
-                if int(wait_seconds) % 10 == 0 and ten_bucket != last_logged_ten:
-                    last_logged_ten = ten_bucket
-                    log_func(f"[状态] 等待中 - 还剩 {wait_seconds:.1f} 秒")
-
-        log_func("[状态] 等待结束 - 触发时间到！立即发包")
+        log_func(f"[状态] 等待中 - 距离触发还有 {wait_seconds:.3f} 秒")
+        target_warmup_url = warmup_url if warmup_url is not None else BASE_URL_WEB
+        wait_until_target_time(
+            target_local_ts=adjusted_sell_start,
+            session=session,
+            warmup_url=target_warmup_url,
+            log_func=log_func,
+        )
+        log_func("[状态] 等待结束 - 达到可信目标时间，立即发包")
     else:
-        log_func(f"开售时间已过 {abs(wait_seconds):.1f} 秒，立即开始抢票")
+        log_func(f"开售时间已过 {abs(wait_seconds):.3f} 秒，立即开始抢票")
 
     return adjusted_sell_start
 
@@ -154,6 +110,8 @@ def presale_worker(config: dict, process_id: str):
     if notifier.enabled:
         log("云湖通知已启用")
 
+    session = None
+    proxy_pool = None
     try:
         log(f"预售模式进程 {process_id} 启动")
         log(f"配置: {json.dumps(config, ensure_ascii=False)}")
@@ -175,8 +133,10 @@ def presale_worker(config: dict, process_id: str):
         ticket_id = config.get("ticket_id")
         purchaser_ids = config.get("purchaser_ids", "")
         ticket_count = config.get("count", 1)  # 前端使用count
-        delay_ms = config.get("delay", 150)  # 普通模式延迟(毫秒)
-        burst_delay_ms = config.get("burst_delay", 70)  # 爆发模式延迟(毫秒)
+        delay_ms = config.get("delay", 150)  # 请求完成后的等待时间 delay_ms
+        burst_delay_ms = config.get("burst_delay", 70)  # 爆发模式请求后等待时间
+        interval_ms = config.get("interval_ms", 0)  # 可选：两次请求开始间的最小间隔 interval_ms
+        jitter_ms = config.get("jitter_ms", None)  # 可选：对称随机波动半径 jitter_ms
         time_offset = config.get("time_offset", 0)  # 时间偏移(秒)
         debug_mode = config.get("debug_mode", False)
         presale_mode = config.get("presale_mode", "merge")
@@ -267,32 +227,41 @@ def presale_worker(config: dict, process_id: str):
 
         log(f"目标：成功抢购 {target_success} 单")
 
+        last_req_elapsed_s = 0.0
+
         while success_count < target_success:
             try:
+                cycle_start_mono = time.perf_counter()
                 current_time = time.time()
 
                 # 判断是否在爆发模式时间内（开抢后2秒内）
                 in_burst_mode = current_time < burst_mode_end_time
 
-                # 计算本次延迟
+                # 计算本次请求后等待时间（无偏置对称抖动，遵守平台频率限制）
                 if in_aggressive_mode:
-                    delay = get_random_delay_ms(aggressive_delay_ms)
+                    target_delay_ms = aggressive_delay_ms
                     mode_text = f"猛攻模式(剩余{aggressive_remaining}次)"
                 elif in_burst_mode:
-                    delay = get_random_delay_ms(burst_delay_ms)
+                    target_delay_ms = burst_delay_ms
                     mode_text = "爆发模式"
                 else:
-                    delay = get_random_delay_ms(delay_ms)
+                    target_delay_ms = delay_ms
                     mode_text = "正常模式"
 
-                if order_count == 0:
-                    log(f"[{mode_text}] 第1次下单，准点零延迟直发")
-                else:
-                    log(f"[{mode_text}] 第{order_count+1}次下单，延迟: {delay*1000:.2f}ms")
-                    time.sleep(delay)
+                actual_sleep_ms = 0.0
+                if order_count > 0:
+                    planned_sleep_s = compute_wait_delay_s(
+                        delay_ms=float(target_delay_ms),
+                        req_elapsed_s=last_req_elapsed_s,
+                        interval_ms=float(interval_ms),
+                        jitter_ms=float(jitter_ms) if jitter_ms is not None else None,
+                    )
+                    sleep_t0 = time.perf_counter()
+                    time.sleep(planned_sleep_s)
+                    actual_sleep_ms = (time.perf_counter() - sleep_t0) * 1000.0
 
                 # 检查是否需要从代理池获取新代理（预热好的代理）
-                if proxy_pool and (order_count % 5 == 0 or not session.proxies):  # 每5次请求或没有代理时，尝试获取缓存代理
+                if proxy_pool and (order_count % 5 == 0 or not session.proxies):
                     try:
                         cached_proxy = proxy_pool.get_proxy()
                         if cached_proxy:
@@ -301,12 +270,22 @@ def presale_worker(config: dict, process_id: str):
                     except Exception as e:
                         log(f"[代理池] 获取代理失败: {e}")
 
-                # 提交订单
+                # 提交订单并精确测量 HTTP 请求耗时
+                req_t0 = time.perf_counter()
                 if presale_mode == "split" and purchaser_id_list:
                     purchaser_id = purchaser_id_list[success_count % len(purchaser_id_list)]
                     result, retry, should_stop, details = submit_ticket_order_with_details(session, ticket_id, purchaser_id, debug_mode, 1, notifier, juliang_api_url)
                 else:
                     result, retry, should_stop, details = submit_ticket_order_with_details(session, ticket_id, purchaser_ids, debug_mode, ticket_count, notifier, juliang_api_url)
+                req_end_mono = time.perf_counter()
+
+                last_req_elapsed_s = req_end_mono - req_t0
+                req_ms = last_req_elapsed_s * 1000.0
+                cycle_ms = (req_end_mono - cycle_start_mono) * 1000.0
+                log(
+                    f"[{mode_text}] 第{order_count+1}次请求 | "
+                    f"请求耗时: {req_ms:.1f}ms | 休眠耗时: {actual_sleep_ms:.1f}ms | 周期耗时: {cycle_ms:.1f}ms"
+                )
 
                 order_count += 1
                 
@@ -420,13 +399,18 @@ def presale_worker(config: dict, process_id: str):
         import traceback
         log(traceback.format_exc())
     finally:
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass
         # 停止代理池
         try:
             if proxy_pool:
                 from utils.proxy.proxy_pool import stop_proxy_pool
                 stop_proxy_pool(process_id)
                 log("[代理池] 已停止")
-        except:
+        except Exception:
             pass
 
 

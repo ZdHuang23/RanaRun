@@ -211,20 +211,21 @@ def cleanup_processes():
 
 @process_bp.route('/time_offset', methods=['GET'])
 def calculate_time_offset():
-    """计算时间偏移量"""
+    """计算时间偏移量与时钟/网络/调度四维指标"""
     try:
-        from utils.time_sync import calculate_time_offset as calc_offset
+        from utils.time_sync import measure_time_sync_metrics
 
-        offset = calc_offset()
+        metrics = measure_time_sync_metrics()
 
-        if offset is None:
+        if metrics is None:
             return jsonify({"success": False, "error": "计算时间偏移失败"}), 500
 
         return jsonify({
             "success": True,
             "data": {
-                "offset": offset,
-                "offset_ms": offset * 1000
+                "offset": metrics["trigger_offset_s"],
+                "offset_ms": metrics["trigger_offset_ms"],
+                "metrics": metrics,
             }
         })
     except Exception as e:

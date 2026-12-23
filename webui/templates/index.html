@@ -319,7 +319,7 @@
                             <input type="number" class="form-control" id="presale-time-offset" value="0" step="0.01">
                             <button class="btn btn-secondary" onclick="calculateTimeOffset()">自动计算</button>
                         </div>
-                        <small style="color: #666;">发包时间偏移补偿（含单程延迟与20ms安全垫），正数表示本地需提前触发（本地表偏慢）</small>
+                        <small style="color: #666;">可信时钟触发偏移（以可信时间源达到目标时间为执行条件，不按RTT比例倒扣提前量）</small>
                         <div id="time-offset-result" style="margin-top: 5px; font-size: 12px;"></div>
                     </div>
                     <div class="form-group checkbox-group">
@@ -1438,7 +1438,16 @@
 
                 let color = '#28a745';
                 let direction = offsetMs >= 0 ? '本地触发需提前' : '本地触发需延后';
-                resultDiv.innerHTML = `<span style="color: ${color};">${direction} ${Math.abs(offsetMs).toFixed(2)}ms（已含+20ms安全垫）</span>`;
+                const m = result.data.metrics;
+                if (m) {
+                    resultDiv.innerHTML = `<span style="color: ${color};">${direction} ${Math.abs(offsetMs).toFixed(2)}ms</span>` +
+                        `<div style="color: #555; margin-top: 3px; line-height: 1.5;">` +
+                        `钟差: ${m.ntp_offset_ms.toFixed(2)}ms (NTP偏差 ${m.ntp_spread_ms.toFixed(2)}ms, 保护垫 +${m.clock_guard_ms.toFixed(2)}ms)<br>` +
+                        `TCP RTT中位数: ${m.rtt_median_ms.toFixed(2)}ms (波动P90-P10: ${m.rtt_p90_p10_ms.toFixed(2)}ms) | 调度P95误差: ${m.sched_p95_ms.toFixed(2)}ms` +
+                        `</div>`;
+                } else {
+                    resultDiv.innerHTML = `<span style="color: ${color};">${direction} ${Math.abs(offsetMs).toFixed(2)}ms</span>`;
+                }
             } else {
                 resultDiv.innerHTML = `<span style="color: #dc3545;">计算失败: ${result.error}</span>`;
             }

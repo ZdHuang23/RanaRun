@@ -47,7 +47,7 @@ def get_ticket_info(session, ticket_id, log_func, event_id=None):
         return None
 
 
-def wait_for_sale_start(sell_start_time_ms, time_offset, log_func, log_file, session=None, warmup_url=None):
+def wait_for_sale_start(sell_start_time_ms, time_offset, log_func, log_file, session=None, warmup_url=None, allow_immediate=False):
     """
     等待到开售时间（连接预热在独立后台线程异步执行，绝不阻塞计时主线程）
     Args:
@@ -57,11 +57,15 @@ def wait_for_sale_start(sell_start_time_ms, time_offset, log_func, log_file, ses
         log_file: 日志文件路径
         session: 可选的 requests.Session，供后台线程异步预热底层连接池
         warmup_url: 预热目标 URL（默认 BASE_URL_WEB）
+        allow_immediate: 当开售时间缺失或已过时是否允许立即开抢（防二开旧时间戳误触发提前刷封IP）
     Returns:
-        实际本地触发时间（秒时间戳）
+        实际本地触发时间（秒时间戳），若因安全保护拦截则返回 None
     """
     if not sell_start_time_ms:
-        log_func("未获取到开售时间，立即开始抢票")
+        if not allow_immediate:
+            log_func("[安全拦截] 未获取到有效开售时间，且未勾选允许立即开抢，已停止进程以防提前刷封IP！请手动填写开抢时间。")
+            return None
+        log_func("未设置未来开售时间（已确认立即开抢），立即开始抢票")
         return time.time()
 
     sell_start_time = sell_start_time_ms / 1000.0
@@ -71,12 +75,12 @@ def wait_for_sale_start(sell_start_time_ms, time_offset, log_func, log_file, ses
     sell_start_str = datetime.fromtimestamp(sell_start_time).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     adjusted_str = datetime.fromtimestamp(adjusted_sell_start).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
-    log_func(f"票种开售时间: {sell_start_str}")
+    log_func(f"目标开售时间: {sell_start_str}")
     log_func(f"本地目标触发时间(严守宁晚不早): {adjusted_str}")
 
     wait_seconds = adjusted_sell_start - current_time
     if wait_seconds > 0:
-        log_func(f"[状态] 等待中 - 距离触发还有 {wait_seconds:.3f} 秒")
+        log_func(f"[状态] 等待中 - 还剩 {wait_seconds:.1f} 秒")
         target_warmup_url = warmup_url if warmup_url is not None else BASE_URL_WEB
         wait_until_target_time(
             target_local_ts=adjusted_sell_start,
@@ -86,7 +90,14 @@ def wait_for_sale_start(sell_start_time_ms, time_offset, log_func, log_file, ses
         )
         log_func("[状态] 等待结束 - 达到可信目标时间，立即发包")
     else:
-        log_func(f"开售时间已过 {abs(wait_seconds):.3f} 秒，立即开始抢票")
+        past_sec = abs(wait_seconds)
+        if past_sec > 5.0 and not allow_immediate:
+            log_func(
+                f"[安全拦截] 目标开售时间 ({sell_start_str}) 已过去 {past_sec:.1f} 秒！"
+                f"若是二开沿用了首开旧时间，请在页面手动填写本次开抢时间（或确认立即开抢）。已安全停止防封IP。"
+            )
+            return None
+        log_func(f"开售时间已过 {past_sec:.3f} 秒（已确认立即开抢），立即开始抢票")
 
     return adjusted_sell_start
 
@@ -136,6 +147,9 @@ def presale_worker(config: dict, process_id: str):
         event_id = config.get("event_id", "")
         ticket_id = config.get("ticket_id")
         config_sell_start_ms = config.get("sell_start_time", 0) or None
+        custom_presale_time_str = (config.get("presale_time") or "").strip()
+        allow_immediate = bool(config.get("allow_immediate", False))
+        max_duration_min = float(config.get("max_duration_min", 3.0))  # 预售冲刺最长持续时间（默认3分钟防刷封IP）
         purchaser_ids = config.get("purchaser_ids", "")
         ticket_count = config.get("count", 1)  # 前端使用count
         delay_ms = config.get("delay", 150)  # 请求完成后的等待时间 delay_ms
@@ -205,18 +219,43 @@ def presale_worker(config: dict, process_id: str):
         # 解析购买者ID
         purchaser_id_list = [pid.strip() for pid in purchaser_ids.split(",") if pid.strip()]
 
-        # 获取票种信息，提取开售时间（优先服务端最新值，失败则使用前端传入的 sell_start_time 兜底）
+        # 获取票种信息，提取开售时间（支持手动指定的开抢时间覆盖接口旧时间，适配二开场景）
+        custom_sell_start_ms = None
+        if custom_presale_time_str:
+            try:
+                dt = datetime.strptime(custom_presale_time_str, "%Y-%m-%d %H:%M:%S")
+                custom_sell_start_ms = int(dt.timestamp() * 1000)
+                log(f"使用自定义/确认的开抢时间: {custom_presale_time_str}")
+            except ValueError:
+                log(f"错误: 自定义开抢时间格式不正确 ({custom_presale_time_str})，应为 YYYY-MM-DD HH:MM:SS")
+                return
+
         log("正在获取票种信息...")
         ticket_info = get_ticket_info(session, ticket_id, log, event_id=event_id)
-        sell_start_time_ms = config_sell_start_ms
         if ticket_info:
-            sell_start_time_ms = ticket_info.get("sellStartTime") or config_sell_start_ms
             ticket_name = ticket_info.get("ticketName") or ticket_info.get("name", "")
             log(f"票种名称: {ticket_name}")
 
-        # 等待到开售时间（传入session用于开售前连接预热）
-        start_time = wait_for_sale_start(sell_start_time_ms, time_offset, log, log_file, session=session)
+        if custom_sell_start_ms:
+            sell_start_time_ms = custom_sell_start_ms
+        elif ticket_info and ticket_info.get("sellStartTime"):
+            sell_start_time_ms = ticket_info.get("sellStartTime")
+        else:
+            sell_start_time_ms = config_sell_start_ms
+
+        # 等待到开售时间（传入session用于后台连接预热）
+        start_time = wait_for_sale_start(
+            sell_start_time_ms,
+            time_offset,
+            log,
+            log_file,
+            session=session,
+            allow_immediate=allow_immediate,
+        )
+        if start_time is None:
+            return
         burst_mode_end_time = start_time + 2  # 爆发模式持续2秒
+        deadline_time = time.time() + max(30.0, max_duration_min * 60.0) if max_duration_min > 0 else None
 
         log(f"开始抢票... 前2秒使用爆发模式({burst_delay_ms}ms)，之后使用正常模式({delay_ms}ms)")
         log(f"实际开抢时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(start_time))}")
@@ -233,22 +272,30 @@ def presale_worker(config: dict, process_id: str):
         log(f"目标：成功抢购 {target_success} 单")
 
         last_req_elapsed_s = 0.0
+        consecutive_out_of_stock = 0
 
         while success_count < target_success:
             try:
                 cycle_start_mono = time.perf_counter()
                 current_time = time.time()
 
+                if deadline_time is not None and current_time >= deadline_time:
+                    log(f"[超时保护] 预售冲刺已达上限 {max_duration_min:.1f} 分钟仍未抢到，自动停止以保护IP不被封禁（如需捡漏请改用低频回流模式）")
+                    break
+
                 # 判断是否在爆发模式时间内（开抢后2秒内）
                 in_burst_mode = current_time < burst_mode_end_time
 
-                # 计算本次请求后等待时间（无偏置对称抖动，遵守平台频率限制）
+                # 计算本次请求后等待时间（开售15秒后若连续20次余票不足，自动降频至1200ms温和探测防刷封IP）
                 if in_aggressive_mode:
                     target_delay_ms = aggressive_delay_ms
                     mode_text = f"猛攻模式(剩余{aggressive_remaining}次)"
                 elif in_burst_mode:
                     target_delay_ms = burst_delay_ms
                     mode_text = "爆发模式"
+                elif consecutive_out_of_stock >= 20 and (current_time - start_time) >= 15.0:
+                    target_delay_ms = max(1200, delay_ms)
+                    mode_text = "售罄降频保护"
                 else:
                     target_delay_ms = delay_ms
                     mode_text = "正常模式"
@@ -371,13 +418,20 @@ def presale_worker(config: dict, process_id: str):
                         time.sleep(1)
                 else:
                     # 检查是否是余票不足
-                    if "余票" in message:
-                        log(f"[余票不足] {message}")
+                    if "余票" in message or "库存" in message or "售罄" in message:
+                        consecutive_out_of_stock += 1
+                        if consecutive_out_of_stock <= 5 or consecutive_out_of_stock % 10 == 0:
+                            log(f"[余票不足] {message} (连续 {consecutive_out_of_stock} 次)")
                         if in_aggressive_mode:
                             in_aggressive_mode = False
                             aggressive_remaining = 0
                             log("[猛攻模式] 余票不足，退出猛攻模式")
-                        # 余票不足时继续尝试，因为可能会有回流票
+                        if consecutive_out_of_stock == 20 and (time.time() - start_time) >= 15.0:
+                            log("[降频保护] 已连续20次提示余票不足且开售已满15秒，自动降频至 1200ms 温和探测防封IP")
+                    else:
+                        consecutive_out_of_stock = 0
+                        if message:
+                            log(f"[重试中] 第{order_count}次未成功: {message}")
 
                     if not retry:
                         log(f"无需重试，抢票失败 (尝试 {order_count} 次)")

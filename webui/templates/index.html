@@ -261,6 +261,11 @@
                         <input type="hidden" id="presale-sell-start-time">
                     </div>
                     <div class="form-group">
+                        <label>开抢时间 (二开/补票请务必核对或手动修改)</label>
+                        <input type="text" class="form-control" id="presale-custom-time" placeholder="格式: YYYY-MM-DD HH:MM:SS (选票种后自动填充)">
+                        <small id="presale-time-hint" style="color: #666;">选中票种后自动填入接口开售时间；若为二开且接口仍是首开旧时间，请手动改为本次开抢时间</small>
+                    </div>
+                    <div class="form-group">
                         <label>选择购买人</label>
                         <div style="display: flex; gap: 5px; margin-bottom: 5px;">
                             <button class="btn btn-sm btn-info" onclick="loadSnipePurchasers('presale')">加载购买人</button>
@@ -322,6 +327,11 @@
                         </div>
                         <small style="color: #666;">可信时钟触发偏移（以可信时间源达到目标时间为执行条件，不按RTT比例倒扣提前量）</small>
                         <div id="time-offset-result" style="margin-top: 5px; font-size: 12px;"></div>
+                    </div>
+                    <div class="form-group">
+                        <label>预售最长冲刺时长 (分钟)</label>
+                        <input type="number" class="form-control" id="presale-max-duration" value="3" min="0.5" max="30" step="0.5">
+                        <small style="color: #666;">超时未抢到自动停止高频POST防刷封IP（建议 2~5 分钟）</small>
                     </div>
                     <div class="form-group checkbox-group">
                         <input type="checkbox" id="presale-debug-mode">
@@ -1317,11 +1327,38 @@
             } else container.innerHTML = `<div class="alert alert-error">${result.error}</div>`;
         }
 
+        function formatTimestampToDateTime(tsMs) {
+            if (!tsMs || tsMs <= 0) return '';
+            const d = new Date(tsMs);
+            const pad = n => String(n).padStart(2, '0');
+            return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        }
+
         function selectSnipeTicket(mode, id, sellStartTime) {
             document.getElementById(`${mode}-ticket-id`).value = id;
             const sellStartInput = document.getElementById(`${mode}-sell-start-time`);
             if (sellStartInput) {
                 sellStartInput.value = sellStartTime || 0;
+            }
+            if (mode === 'presale') {
+                const customTimeInput = document.getElementById('presale-custom-time');
+                const hintEl = document.getElementById('presale-time-hint');
+                if (customTimeInput) {
+                    const formatted = formatTimestampToDateTime(sellStartTime);
+                    customTimeInput.value = formatted;
+                    if (hintEl) {
+                        if (!sellStartTime || sellStartTime <= 0) {
+                            hintEl.style.color = '#dc3545';
+                            hintEl.textContent = '⚠️ 接口未返回开售时间，请手动输入本次开抢时间 (YYYY-MM-DD HH:MM:SS)！';
+                        } else if (sellStartTime < Date.now()) {
+                            hintEl.style.color = '#e67e22';
+                            hintEl.textContent = `⚠️ 接口开售时间 (${formatted}) 已过去！若是二开/补票，请务必手动改为本次开抢时间，否则启动后会立即发请求！`;
+                        } else {
+                            hintEl.style.color = '#28a745';
+                            hintEl.textContent = `✓ 已自动填入未来开售时间 (${formatted})，到点前将安静休眠倒计时`;
+                        }
+                    }
+                }
             }
             document.querySelectorAll(`#${mode}-ticket-list .ticket-item`).forEach(el => el.classList.remove('selected'));
             document.querySelector(`#${mode}-ticket-list .ticket-item[data-ticket-id="${id}"]`).classList.add('selected');
@@ -1465,6 +1502,8 @@
             const eventId = document.getElementById('presale-event-id').value.trim();
             const ticketId = document.getElementById('presale-ticket-id').value;
             const sellStartTime = parseInt(document.getElementById('presale-sell-start-time')?.value) || 0;
+            const customPresaleTime = (document.getElementById('presale-custom-time')?.value || '').trim();
+            const maxDurationMin = parseFloat(document.getElementById('presale-max-duration')?.value) || 3;
             const purchaserIds = document.getElementById('presale-purchaser-ids').value;
             const count = parseInt(document.getElementById('presale-count').value) || 1;
             const delay = parseInt(document.getElementById('presale-delay').value) || 150;
@@ -1480,9 +1519,33 @@
             const selectedCount = purchaserIds.split(',').filter(id => id.trim()).length;
             if (count !== selectedCount) { alert(`购买数量(${count})与选择人数(${selectedCount})不一致！`); return; }
 
+            let allowImmediate = false;
+            if (customPresaleTime) {
+                if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(customPresaleTime)) {
+                    alert('开抢时间格式错误！请按 YYYY-MM-DD HH:MM:SS 填写，例如 2026-12-26 19:00:00');
+                    return;
+                }
+                const parsedMs = new Date(customPresaleTime.replace(' ', 'T')).getTime();
+                if (isNaN(parsedMs)) {
+                    alert('开抢时间无效，请检查日期与时间');
+                    return;
+                }
+                if (parsedMs <= Date.now()) {
+                    if (!confirm(`⚠️ 注意：你设置的开抢时间 (${customPresaleTime}) 已经过去！\n\n如果现在启动，程序不会倒计时，而是会【立即开始高频发送下单请求】（若是等二开会提前把IP刷封）！\n\n确定要立即开抢吗？`)) {
+                        return;
+                    }
+                    allowImmediate = true;
+                }
+            } else if (!sellStartTime || sellStartTime <= Date.now()) {
+                if (!confirm('⚠️ 注意：当前未填写未来开抢时间，且票种接口开售时间已过或为空！\n\n现在启动会【立即开始高频发送下单请求】！确定要立即开抢吗？')) {
+                    return;
+                }
+                allowImmediate = true;
+            }
+
             // 合并云湖配置（巨量代理配置改为全局配置，从后端自动获取）
             const yhchatConfig = getYHChatConfig();
-            const processConfig = { env_file: envFile, event_id: eventId, ticket_id: ticketId, sell_start_time: sellStartTime, purchaser_ids: purchaserIds, count, delay, burst_delay: burstDelay, time_offset: timeOffset / 1000, debug_mode: debugMode, presale_mode: orderMode, aggressive_mode: aggressiveMode, aggressive_delay: aggressiveDelay, aggressive_count: aggressiveCount, ...yhchatConfig };
+            const processConfig = { env_file: envFile, event_id: eventId, ticket_id: ticketId, sell_start_time: sellStartTime, presale_time: customPresaleTime, allow_immediate: allowImmediate, max_duration_min: maxDurationMin, purchaser_ids: purchaserIds, count, delay, burst_delay: burstDelay, time_offset: timeOffset / 1000, debug_mode: debugMode, presale_mode: orderMode, aggressive_mode: aggressiveMode, aggressive_delay: aggressiveDelay, aggressive_count: aggressiveCount, ...yhchatConfig };
 
             const result = await apiRequest('/api/process/create', { method: 'POST', body: JSON.stringify({ name, mode: 'presale', config: processConfig }) });
             if (result.success) {

@@ -160,17 +160,16 @@ class SnipeProcessManager:
                         try:
                             with open(log_file, 'r', encoding='utf-8') as f:
                                 log_content = f.read()
-                                # 检查是否有等待中状态
-                                if '[状态] 等待中' in log_content:
-                                    # 提取剩余时间
+                                # 检查是否有等待中状态（取最新一条倒计时记录，避免卡在第一条秒数）
+                                if '[状态] 等待结束' in log_content:
+                                    process_info.message = '正在抢票中'
+                                elif '[状态] 等待中' in log_content:
                                     import re
-                                    match = re.search(r'还剩 ([\d.]+) 秒', log_content)
-                                    if match:
-                                        process_info.message = f'等待开售中，还剩 {match.group(1)} 秒'
+                                    matches = re.findall(r'(?:还剩|距离触发还有) ([\d.]+) 秒', log_content)
+                                    if matches:
+                                        process_info.message = f'等待开售中，还剩 {matches[-1]} 秒'
                                     else:
                                         process_info.message = '等待开售中'
-                                elif '[状态] 等待结束' in log_content:
-                                    process_info.message = '正在抢票中'
                         except:
                             pass
 

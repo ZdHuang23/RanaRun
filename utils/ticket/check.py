@@ -137,36 +137,41 @@ def get_ticket_type_list(session: requests.Session, event_main_id: str, base_del
         return None
 
 
-def get_ticket_info(session: requests.Session, ticket_id: str, base_delay: float) -> Optional[dict]:
+def get_ticket_info(
+    session: requests.Session,
+    ticket_id: str,
+    base_delay: float,
+    event_main_id: Optional[str] = None,
+) -> Optional[dict]:
     """
-    获取票种详细信息（增加随机延迟和提示）
-    Args:
-        session: requests会话
-        ticket_id: 票种ID
-        base_delay: 基准延迟
-    Returns:
-        票种详细信息响应数据，失败返回None
+    获取票种详细信息（若提供 event_main_id，通过 get_ticket_type_list 精确匹配返回目标票种字典）
     """
+    if event_main_id:
+        ticket_data = get_ticket_type_list(session, str(event_main_id), base_delay)
+        if ticket_data and isinstance(ticket_data, dict):
+            if "result" in ticket_data and ticket_data.get("isSuccess"):
+                t_list = ticket_data.get("result", {}).get("ticketTypeList", [])
+            else:
+                t_list = ticket_data.get("ticketTypeList", [])
+            for t in t_list:
+                if str(t.get("id")) == str(ticket_id):
+                    return t
+        return None
+
     actual_delay = get_random_delay(base_delay)
     time.sleep(actual_delay)
-
     try:
-        params = {"ticketId": ticket_id}
-        url = BASE_URL_WEB + TICKET_INFO_URL
-        
-        response = session.get(url, params=params, timeout=10)
-        
+        url = BASE_URL_WEB + GET_TICKET_TYPE_URL
+        response = session.get(url, params={"ticketId": ticket_id}, timeout=10)
         try:
             result = response.json()
-        except:
+        except Exception:
             result = {}
-        
         if wait_if_ip_blocked(response, result):
             return None
-        
         response.raise_for_status()
-        return response.json()
-    except Exception as e:
+        return result
+    except Exception:
         return None
     
 def get_purchaser_list(session: requests.Session, base_delay: float = 0.5) -> Optional[List[dict]]:

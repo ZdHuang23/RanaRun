@@ -9,6 +9,24 @@ from utils.vdevice.latest import get_latest_ver
 def env_to_request_session(env: dict) -> requests.Session:
     session = requests.Session()
 
+    # 未在环境内显式配置代理时，忽略系统环境变量代理，避免梯子劫持国内TLS握手报 SSLEOFError
+    if not (env.get("proxy") and str(env.get("proxy")).strip()):
+        session.trust_env = False
+
+    # 为连接池配置底层自动重试，抵御偶发的 TLS EOF / 连接重置
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+    retry_strategy = Retry(
+        total=2,
+        connect=2,
+        read=1,
+        backoff_factor=0.25,
+        raise_on_status=False,
+    )
+    default_adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=4, pool_maxsize=8)
+    session.mount("http://", default_adapter)
+    session.mount("https://", default_adapter)
+
     # 使用单数 header（与环境文件格式保持一致）
     header = env["header"].copy()
     if "Cookie" in header:
@@ -57,16 +75,17 @@ def env_to_request_session(env: dict) -> requests.Session:
                     )
 
             # 为HTTP和HTTPS请求都使用自定义适配器
-            session.mount('http://', SourceIPAdapter(exit_ip))
-            session.mount('https://', SourceIPAdapter(exit_ip))
+            session.mount('http://', SourceIPAdapter(exit_ip, max_retries=retry_strategy))
+            session.mount('https://', SourceIPAdapter(exit_ip, max_retries=retry_strategy))
         except Exception as e:
             print(f"设置出口IP失败: {e}")
 
-    # 先请求www.allcpp.cn获取基础cookie
-    try:
-        session.get("https://www.allcpp.cn/")
-    except Exception as e:
-        print(f"获取基础cookie失败: {e}")
+    # 仅在本地尚无cookie时请求一次首页获取基础cookie，避免每次API调用都多余握手触发TLS限流
+    if not env.get("cookie"):
+        try:
+            session.get("https://www.allcpp.cn/", timeout=5)
+        except Exception as e:
+            print(f"获取基础cookie失败: {e}")
 
     return session
 

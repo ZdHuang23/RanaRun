@@ -139,10 +139,11 @@ def submit_ticket_order_with_details(session: requests.Session, ticket_id: str, 
         from utils.proxy.juliang_proxy import get_juliang_manager
         juliang_manager = get_juliang_manager(juliang_api_url)
 
-        # 调试输出：显示代理管理器状态
-        console.print(f"[dim][调试] 巨量代理API URL: {juliang_api_url[:50] if juliang_api_url else '未配置'}...[/dim]")
-        console.print(f"[dim][调试] 巨量代理管理器已配置: {juliang_manager.is_configured()}[/dim]")
-        console.print(f"[dim][调试] 当前session代理: {session.proxies if session.proxies else '无'}[/dim]")
+        # 调试输出：仅在开启调试模式时打印代理管理器状态，避免高频抢票时多余终端I/O开销
+        if debug_mode:
+            console.print(f"[dim][调试] 巨量代理API URL: {juliang_api_url[:50] if juliang_api_url else '未配置'}...[/dim]")
+            console.print(f"[dim][调试] 巨量代理管理器已配置: {juliang_manager.is_configured()}[/dim]")
+            console.print(f"[dim][调试] 当前session代理: {session.proxies if session.proxies else '无'}[/dim]")
 
         # 如果配置了巨量代理，确保session使用代理
         if juliang_manager.is_configured():
@@ -229,33 +230,38 @@ def submit_ticket_order_with_details(session: requests.Session, ticket_id: str, 
                 wait_if_ip_blocked(response, result, debug_mode, notifier)
                 return False, True, False, details  # 需要重试
 
-        response.raise_for_status()
+        # 仅当服务端未返回标准业务JSON时才按HTTP状态码抛异常（避免 403 + {"errorCode":-99999,"message":"通道拥挤"} 被跳过业务分支）
+        has_business_json = isinstance(result, dict) and ("message" in result or "isSuccess" in result or "errorCode" in result)
+        if not has_business_json:
+            response.raise_for_status()
 
         # 处理响应提示
-        message = result.get("message", "") if isinstance(result, dict) else str(result)
+        message = str(result.get("message") or "") if isinstance(result, dict) else str(result)
         details["message"] = message
-        
-        # 检查是否限购/已购买
-        if "限购" in message or "已购买" in message or "重复" in message:
+
+        # 1. 明确不可重试的致命终止错误（限购/重复/未答题/未登录/已下架结束）
+        fatal_keywords = ("限购", "已购买", "重复", "实名", "答题", "礼仪", "未登录", "请先登录", "已结束", "已停售", "下架", "不存在")
+        if any(kw in message for kw in fatal_keywords):
             if debug_mode:
-                console.print(f"[yellow][调试][限购提示] {message}[/yellow]")
+                console.print(f"[yellow][调试][不可重试错误] {message}[/yellow]")
             return False, False, True, details
-        
-        elif "拥挤" in message:
+
+        elif "拥挤" in message or (isinstance(result, dict) and result.get("errorCode") == -99999):
             retry_count += 1
+            if not details["message"]:
+                details["message"] = "通道拥挤，请稍后再试"
             if debug_mode:
-                console.print(f"[yellow][调试][通道拥挤] 抢票通道拥挤，建议启用猛攻模式快速重试[/yellow]")
-            # 不等待，直接返回让上层启用猛攻模式
+                console.print(f"[yellow][调试][通道拥挤] 抢票通道拥挤({response.status_code})，快速重试[/yellow]")
             return False, True, False, details
         elif "超时" in message:
             if debug_mode:
-                console.print(f"[red][调试][下单报错] 请求超时，可能是网络不好，协议异常或者本地时间偏差[/red]")
+                console.print(f"[red][调试][下单报错] 请求超时，继续重试[/red]")
             return False, True, False, details
-        elif "余票" in message:
+        elif "余票" in message or "库存" in message or "售罄" in message:
             if debug_mode:
-                console.print(f"[yellow][调试][下单报错] 可用库存不足[/yellow]")
+                console.print(f"[yellow][调试][下单报错] 可用库存不足: {message}[/yellow]")
             return False, True, False, details
-        elif "开票时间未到" in message or "未开始" in message:
+        elif "开票时间未到" in message or "未开始" in message or "未开售" in message or "未到" in message:
             if debug_mode:
                 console.print(f"[yellow][调试][下单报错] 开票时间未到，30ms后快速重试...[/yellow]")
             # 仅短等待30ms后立即补枪，避免原版1秒罚站错过开票窗口
@@ -263,29 +269,24 @@ def submit_ticket_order_with_details(session: requests.Session, ticket_id: str, 
             return False, True, False, details
         elif "频繁" in message:
             if debug_mode:
-                console.print(f"[yellow][调试][请求频繁] 请求过于频繁，尝试切换代理...[/yellow]")
-            console.print(f"[yellow][请求频繁] 检测到请求过于频繁，准备切换代理...[/yellow]")
-            
-            # 尝试切换巨量代理 - 请求频繁时立即强制更换，不等待
+                console.print(f"[yellow][调试][请求频繁] 请求过于频繁，处理退避/切代理...[/yellow]")
+            console.print(f"[yellow][请求频繁] 检测到请求过于频繁...[/yellow]")
+
+            # 配置了巨量代理时立即强制更换
             if juliang_manager.is_configured():
                 console.print(f"[yellow][巨量代理] 正在获取新代理...[/yellow]")
-                # 使用 rotate_proxy 强制立即更换，而不是 mark_proxy_failed
                 new_proxy = juliang_manager.rotate_proxy()
                 if new_proxy:
                     session.proxies = new_proxy
                     console.print(f"[green][巨量代理] 已切换到新代理: {new_proxy['http'][:40]}...[/green]")
-                    console.print(f"[green][巨量代理] 新代理有效期: {juliang_manager.proxy_remain_seconds}秒[/green]")
-                    console.print(f"[green][巨量代理] 已切换代理，立即继续抢票，无需等待！[/green]")
                 else:
-                    console.print(f"[red][巨量代理] 获取新代理失败，等待3秒后重试...[/red]")
-                    import time
-                    time.sleep(3)
+                    console.print(f"[red][巨量代理] 获取新代理失败，退避0.6秒后重试...[/red]")
+                    time.sleep(0.6)
             else:
-                # 没有配置巨量代理，等待5秒后重试
-                console.print(f"[yellow]未配置巨量代理，等待5秒后重试...[/yellow]")
-                import time
-                time.sleep(5)
-            
+                # 无代理时采用 0.6s 短退避降频（避免原版死睡5秒直接错过整个开票窗口）
+                console.print(f"[yellow]未配置动态代理，退避 0.6 秒后继续重试...[/yellow]")
+                time.sleep(0.6)
+
             return False, True, False, details
         elif result.get("isSuccess") == True:
             if debug_mode:
@@ -318,11 +319,12 @@ def submit_ticket_order_with_details(session: requests.Session, ticket_id: str, 
             return True, False, False, details
         else:
             if debug_mode:
-                console.print(f"[red][调试][下单失败] 抢票失败！[/red]")
+                console.print(f"[red][调试][未分类响应] {message}[/red]")
                 result_json = json.dumps(result, ensure_ascii=False, indent=2)
                 syntax = Syntax(result_json, "json", theme="monokai", line_numbers=False)
                 console.print(Panel(syntax, title="响应内容", border_style="red"))
-            return False, False, False, details
+            # 服务端高峰期未枚举的临时错误（如“系统繁忙/请稍后”）默认允许继续重试，避免首枪误退出
+            return False, True, False, details
     except Exception as e:
         details["message"] = str(e)
         if debug_mode:

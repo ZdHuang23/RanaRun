@@ -27,32 +27,20 @@ def get_random_delay_ms(base_delay_ms: int, jitter_ms: float = None) -> float:
     return compute_wait_delay_s(delay_ms=float(base_delay_ms), jitter_ms=jitter_ms)
 
 
-def submit_ticket_order(session, ticket_id: str, purchaser_ids: str, count: int, debug_mode: bool = False) -> tuple[bool, bool, bool]:
+def submit_ticket_order(session, ticket_id: str, purchaser_ids: str, count: int, debug_mode: bool = False) -> tuple[bool, bool, bool, dict]:
     """
-    提交购票订单
-    Args:
-        session: 请求会话
-        ticket_id: 票种ID
-        purchaser_ids: 购买者ID列表（逗号分隔）
-        count: 购买数量
-        debug_mode: 是否开启调试模式
-    Returns:
-        (是否成功, 是否需要重试, 是否应该停止)
+    提交购票订单并返回详细信息
     """
     try:
-        from utils.ticket.purchase import submit_ticket_order as submit_order
-        
-        result, retry, should_stop = submit_order(session, ticket_id, purchaser_ids, debug_mode, count)
-        
-        # 调试模式下打印详细返回信息
+        from utils.ticket.purchase import submit_ticket_order_with_details
+        result, retry, should_stop, details = submit_ticket_order_with_details(session, ticket_id, purchaser_ids, debug_mode, count)
         if debug_mode and not result:
             console.print(f"[dim][调试] 下单结果: 成功={result}, 重试={retry}, 停止={should_stop}[/dim]")
-        
-        return result, retry, should_stop
+        return result, retry, should_stop, details or {}
     except Exception as e:
         if debug_mode:
             console.print(f"[red][下单失败] 提交订单失败: {e}[/red]")
-        return False, True, False
+        return False, True, False, {"message": str(e)}
 
 
 def run_presale_mode(config_file):
@@ -160,6 +148,8 @@ def run_presale_mode(config_file):
         # 合并模式：一次下单ticket_count张，成功1单即可
         total_orders = 1
     
+    consecutive_out_of_stock = 0
+
     try:
         while success_count < total_orders:
             cycle_start_mono = time.perf_counter()
@@ -168,10 +158,13 @@ def run_presale_mode(config_file):
             # 判断是否在爆发模式时间内
             in_burst_mode = current_time < burst_mode_end_time
             
-            # 计算目标请求后休眠基准（无偏置对称抖动）
+            # 计算目标请求后休眠基准（无偏置对称抖动 + 售罄降频防封保护）
             if in_burst_mode:
                 target_delay_ms = burst_delay * 1000.0
                 mode_text = "[bold red]爆发模式[/bold red]"
+            elif consecutive_out_of_stock >= 20 and (current_time - start_time) >= 15.0:
+                target_delay_ms = max(1200.0, presale_delay * 1000.0)
+                mode_text = "[yellow]售罄降频保护[/yellow]"
             else:
                 target_delay_ms = presale_delay * 1000.0
                 mode_text = "[cyan]正常模式[/cyan]"
@@ -196,23 +189,25 @@ def run_presale_mode(config_file):
                 else:
                     purchaser_id = ""
 
-                result, retry, should_stop = submit_ticket_order(session, ticket_id, purchaser_id, 1, debug_mode)
+                result, retry, should_stop, details = submit_ticket_order(session, ticket_id, purchaser_id, 1, debug_mode)
             else:
-                result, retry, should_stop = submit_ticket_order(session, ticket_id, purchaser_ids, ticket_count, debug_mode)
+                result, retry, should_stop, details = submit_ticket_order(session, ticket_id, purchaser_ids, ticket_count, debug_mode)
             req_end_mono = time.perf_counter()
 
             last_req_elapsed_s = req_end_mono - req_t0
             req_ms = last_req_elapsed_s * 1000.0
             cycle_ms = (req_end_mono - cycle_start_mono) * 1000.0
+            msg = details.get("message") or ""
             console.print(
                 f"[{mode_text}] 第{attempt_count+1}次请求 | "
                 f"请求耗时: {req_ms:.1f}ms | 休眠耗时: {actual_sleep_ms:.1f}ms | 周期耗时: {cycle_ms:.1f}ms"
+                + (f" | 响应: {msg}" if msg and not result else "")
             )
 
             attempt_count += 1
 
             if should_stop:
-                console.print("[yellow]检测到限购或已购买，停止抢票[/yellow]")
+                console.print(f"[yellow]检测到不可重试状态 ({msg})，停止抢票[/yellow]")
                 break
 
             if result:
@@ -224,6 +219,11 @@ def run_presale_mode(config_file):
                 if presale_mode == "split":
                     time.sleep(0.5)
             else:
+                if any(k in msg for k in ("余票", "库存", "售罄")):
+                    consecutive_out_of_stock += 1
+                else:
+                    consecutive_out_of_stock = 0
+
                 if not retry:
                     console.print("[yellow]无需重试，抢票失败[/yellow]")
                     if debug_mode:

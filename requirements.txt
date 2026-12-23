@@ -11,6 +11,7 @@ certifi==2026.2.25
 charset-normalizer==3.4.7
 idna==3.11
 PySocks==1.7.1
+brotli>=1.1.0
 
 # 终端UI
 rich==14.3.3

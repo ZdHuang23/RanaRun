@@ -540,9 +540,9 @@ def start_presale_mode(app):
     try:
         if sys.platform == "win32":
             subprocess.Popen([sys.executable, script_path, config_file], creationflags=subprocess.CREATE_NEW_CONSOLE)
+            app.console.print("[green]抢票窗口已启动！请在新窗口中查看抢票进度[/green]")
         elif sys.platform == "darwin":
             # macOS - 使用 Terminal.app 打开新窗口
-            # 创建临时脚本文件
             temp_script = f"/tmp/presale_worker_{int(time.time())}.sh"
             with open(temp_script, "w") as f:
                 f.write(f"#!/bin/bash\n")
@@ -551,11 +551,11 @@ def start_presale_mode(app):
                 f.write(f"rm -f '{temp_script}'\n")
             os.chmod(temp_script, 0o755)
             subprocess.Popen(["open", "-a", "Terminal", temp_script])
+            app.console.print("[green]抢票窗口已启动！请在新窗口中查看抢票进度[/green]")
         else:
-            subprocess.Popen([sys.executable, script_path, config_file])
-
-        app.console.print("[green]抢票窗口已启动！[/green]")
-        app.console.print("[yellow]请在新窗口中查看抢票进度[/yellow]")
+            # Linux / 云服务器 SSH 终端：直接在当前终端前台运行，避免抢输入或丢输出
+            app.console.print("[green]在当前终端启动预售抢票（按 Ctrl+C 可中断返回菜单）...[/green]\n")
+            subprocess.run([sys.executable, script_path, config_file])
     except Exception as e:
         app.console.print(f"[red]启动抢票窗口失败: {e}[/red]")
     

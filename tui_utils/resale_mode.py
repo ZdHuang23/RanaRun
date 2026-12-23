@@ -499,7 +499,6 @@ def start_resale_mode(app):
             )
         elif sys.platform == "darwin":
             # macOS - 使用 Terminal.app 打开新窗口
-            # 创建临时脚本文件
             temp_script = f"/tmp/resale_worker_{int(time.time())}.sh"
             with open(temp_script, "w") as f:
                 f.write(f"#!/bin/bash\n")
@@ -508,17 +507,12 @@ def start_resale_mode(app):
                 f.write(f"rm -f '{temp_script}'\n")
             os.chmod(temp_script, 0o755)
             subprocess.Popen(["open", "-a", "Terminal", temp_script])
+            app.console.print("[green]抢票进程已启动，请查看新窗口[/green]")
+            app.console.print("[dim]提示: 关闭新窗口即可停止抢票[/dim]")
         else:
-            # Linux
-            subprocess.Popen(
-                [sys.executable, script_path, config_file],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True
-            )
-        
-        app.console.print("[green]抢票进程已启动，请查看新窗口[/green]")
-        app.console.print("[dim]提示: 关闭新窗口即可停止抢票[/dim]")
+            # Linux / 云服务器 SSH 终端：直接在当前终端前台运行，避免日志被丢弃到 DEVNULL
+            app.console.print("[green]在当前终端启动回流抢票（按 Ctrl+C 可中断返回菜单）...[/green]\n")
+            subprocess.run([sys.executable, script_path, config_file])
         
     except Exception as ex:
         app.console.print(f"[red]启动失败: {str(ex)}[/red]")

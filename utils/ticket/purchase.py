@@ -186,7 +186,7 @@ def submit_ticket_order_with_details(session: requests.Session, ticket_id: str, 
             else:
                 console.print(f"[dim][调试] 未使用代理[/dim]")
 
-        response = session.post(BASE_URL_WEB+PAY_TICKET_URL, json=request_data, timeout=10)
+        response = session.post(BASE_URL_WEB+PAY_TICKET_URL, json=request_data, timeout=3.5)
 
         # 检查是否IP被风控
         try:
@@ -257,10 +257,9 @@ def submit_ticket_order_with_details(session: requests.Session, ticket_id: str, 
             return False, True, False, details
         elif "开票时间未到" in message or "未开始" in message:
             if debug_mode:
-                console.print(f"[yellow][调试][下单报错] 开票时间未到，等待后重试...[/yellow]")
-            # 等待1秒后重试，避免频繁请求
-            import time
-            time.sleep(1)
+                console.print(f"[yellow][调试][下单报错] 开票时间未到，30ms后快速重试...[/yellow]")
+            # 仅短等待30ms后立即补枪，避免原版1秒罚站错过开票窗口
+            time.sleep(0.03)
             return False, True, False, details
         elif "频繁" in message:
             if debug_mode:

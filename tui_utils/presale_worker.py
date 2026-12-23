@@ -31,7 +31,7 @@ def get_random_delay_ms(base_delay_ms: int) -> float:
     return max(0.01, actual_delay)
 
 
-def submit_ticket_order(session, ticket_id: str, purchaser_ids: str, count: int, debug_mode: bool = False) -> tuple[bool, bool]:
+def submit_ticket_order(session, ticket_id: str, purchaser_ids: str, count: int, debug_mode: bool = False) -> tuple[bool, bool, bool]:
     """
     提交购票订单
     Args:
@@ -41,7 +41,7 @@ def submit_ticket_order(session, ticket_id: str, purchaser_ids: str, count: int,
         count: 购买数量
         debug_mode: 是否开启调试模式
     Returns:
-        (是否成功, 是否需要重试)
+        (是否成功, 是否需要重试, 是否应该停止)
     """
     try:
         from utils.ticket.purchase import submit_ticket_order as submit_order
@@ -52,11 +52,11 @@ def submit_ticket_order(session, ticket_id: str, purchaser_ids: str, count: int,
         if debug_mode and not result:
             console.print(f"[dim][调试] 下单结果: 成功={result}, 重试={retry}, 停止={should_stop}[/dim]")
         
-        return result, retry
+        return result, retry, should_stop
     except Exception as e:
         if debug_mode:
             console.print(f"[red][下单失败] 提交订单失败: {e}[/red]")
-        return False, True
+        return False, True, False
 
 
 def run_presale_mode(config_file):
@@ -131,29 +131,41 @@ def run_presale_mode(config_file):
     actual_presale_timestamp = presale_timestamp - time_offset
     actual_presale_time = datetime.fromtimestamp(actual_presale_timestamp)
     
-    console.print(f"[cyan]本地开抢时间: {actual_presale_time.strftime('%Y-%m-%d %H:%M:%S')}[/cyan]")
+    console.print(f"[cyan]本地触发时间(含偏移与安全垫): {actual_presale_time.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}[/cyan]")
     console.print()
     
-    # 等待到开抢时间
+    # 等待到开抢时间（含开售前2.5秒HTTPS连接预热）
     console.print("[yellow]等待开抢时间...[/yellow]")
+    warmed_up = False
     while True:
         current_time = time.time()
         remaining = actual_presale_timestamp - current_time
         
         if remaining <= 0:
             break
+
+        if not warmed_up and remaining <= 2.5:
+            warmed_up = True
+            try:
+                from utils.urls import BASE_URL_WEB
+                session.head(BASE_URL_WEB, timeout=1.5)
+                console.print("[green][预热] HTTPS连接预热完成[/green]")
+            except Exception as e:
+                console.print(f"[dim][预热] 连接预热跳过: {e}[/dim]")
+            continue
         
         if remaining > 60:
             console.print(f"[dim]距离开抢还有 {int(remaining/60)} 分钟[/dim]")
-            time.sleep(min(30, remaining - 60))
+            time.sleep(min(30, remaining - 30))
         elif remaining > 10:
             console.print(f"[dim]距离开抢还有 {int(remaining)} 秒[/dim]")
-            time.sleep(min(5, remaining - 10))
+            time.sleep(min(5, remaining - 5))
         elif remaining > 1:
             console.print(f"[yellow]距离开抢还有 {remaining:.1f} 秒[/yellow]")
             time.sleep(0.1)
+        elif remaining > 0.05:
+            time.sleep(0.01)
         else:
-            console.print(f"[red]距离开抢还有 {remaining:.3f} 秒[/red]")
             time.sleep(0.001)
     
     console.print("\n[bold red]开始抢票！！！[/bold red]")
@@ -162,18 +174,19 @@ def run_presale_mode(config_file):
     # 开始抢票
     start_time = time.time()
     success = False
-    order_count = 0
+    attempt_count = 0
+    success_count = 0
     burst_mode_end_time = start_time + 2  # 爆发模式持续2秒
     
-    # 计算需要抢的票数
+    # 计算需要成功抢到的订单数
     if presale_mode == "split":
-        # 分离模式：每单1张，需要抢ticket_count次
+        # 分离模式：每单1张，需要成功抢到ticket_count单
         total_orders = ticket_count
     else:
-        # 合并模式：一次下单ticket_count张
+        # 合并模式：一次下单ticket_count张，成功1单即可
         total_orders = 1
     
-    while order_count < total_orders:
+    while success_count < total_orders:
         current_time = time.time()
         
         # 判断是否在爆发模式时间内
@@ -187,29 +200,39 @@ def run_presale_mode(config_file):
             delay = get_random_delay_ms(presale_delay * 1000)
             mode_text = "[cyan]正常模式[/cyan]"
         
-        console.print(f"[{mode_text}] 第{order_count+1}次下单，延迟: {delay*1000:.2f}ms")
-        
-        time.sleep(delay)
+        if attempt_count == 0:
+            console.print(f"[{mode_text}] 第1次下单，准点零延迟直发")
+        else:
+            console.print(f"[{mode_text}] 第{attempt_count+1}次下单，延迟: {delay*1000:.2f}ms")
+            time.sleep(delay)
         
         # 提交订单
         if presale_mode == "split":
             # 分离模式：每次下单1张
             if purchaser_id_list:
-                purchaser_id = purchaser_id_list[order_count % len(purchaser_id_list)]
+                purchaser_id = purchaser_id_list[success_count % len(purchaser_id_list)]
             else:
                 purchaser_id = ""
 
-            result, retry = submit_ticket_order(session, ticket_id, purchaser_id, 1, debug_mode)
+            result, retry, should_stop = submit_ticket_order(session, ticket_id, purchaser_id, 1, debug_mode)
         else:
             # 合并模式：一次下单多张
-            result, retry = submit_ticket_order(session, ticket_id, purchaser_ids, ticket_count, debug_mode)
+            result, retry, should_stop = submit_ticket_order(session, ticket_id, purchaser_ids, ticket_count, debug_mode)
 
-        order_count += 1
+        attempt_count += 1
+
+        if should_stop:
+            console.print("[yellow]检测到限购或已购买，停止抢票[/yellow]")
+            break
 
         if result:
-            success = True
-            console.print("[bold green]抢票成功！[/bold green]")
-            break
+            success_count += 1
+            console.print(f"[bold green]第 {success_count}/{total_orders} 单抢票成功！（共尝试 {attempt_count} 次）[/bold green]")
+            if success_count >= total_orders:
+                success = True
+                break
+            if presale_mode == "split":
+                time.sleep(0.5)
         else:
             if not retry:
                 console.print("[yellow]无需重试，抢票失败[/yellow]")
@@ -217,7 +240,8 @@ def run_presale_mode(config_file):
                     console.print("[dim][调试] 详细错误信息见上方输出[/dim]")
                 break
             else:
-                console.print("[yellow]抢票失败，继续重试...[/yellow]")
+                if attempt_count % 5 == 1 or debug_mode:
+                    console.print(f"[yellow]暂未成功（已尝试 {attempt_count} 次），继续重试...[/yellow]")
         
         # 检查是否超时，需要转入回流模式
         elapsed_time = (time.time() - start_time) / 60  # 转换为分钟
@@ -281,7 +305,9 @@ def start_reflux_mode(config_file):
             os.chmod(temp_script, 0o755)
             subprocess.Popen(["open", "-a", "Terminal", temp_script])
         else:
-            subprocess.Popen([sys.executable, script_path, resale_config_file])
+            # Linux/SSH终端：直接在当前终端前台运行回流模式
+            subprocess.run([sys.executable, script_path, resale_config_file])
+            return
 
         console.print("[green]回流模式窗口已启动！[/green]")
     except Exception as e:

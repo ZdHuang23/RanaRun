@@ -49,60 +49,83 @@ def get_ticket_info(session, ticket_id, log_func):
         return None
 
 
-def wait_for_sale_start(sell_start_time_ms, time_offset, log_func, log_file):
+def wait_for_sale_start(sell_start_time_ms, time_offset, log_func, log_file, session=None):
     """
     等待到开售时间
     Args:
         sell_start_time_ms: 开售时间（毫秒时间戳）
-        time_offset: 时间偏移（秒）
+        time_offset: 时间偏移（秒，正数表示本地应提前触发）
         log_func: 日志函数
         log_file: 日志文件路径，用于写入状态标记
+        session: 可选的requests.Session，用于开售前预热HTTPS连接
     Returns:
-        实际开售时间（秒时间戳，考虑偏移）
+        实际本地开抢时间（秒时间戳，考虑偏移）
     """
     if not sell_start_time_ms:
         log_func("未获取到开售时间，立即开始抢票")
-        return time.time() + time_offset
+        return time.time()
 
     # 转换为秒
     sell_start_time = sell_start_time_ms / 1000
 
-    # 考虑时间偏移后的开售时间
-    adjusted_sell_start = sell_start_time + time_offset
+    # 考虑时间偏移后的本地触发时间（修正符号：server_time - offset）
+    adjusted_sell_start = sell_start_time - time_offset
 
     current_time = time.time()
 
-    # 格式化时间显示
-    sell_start_str = datetime.fromtimestamp(sell_start_time).strftime("%Y-%m-%d %H:%M:%S")
-    adjusted_str = datetime.fromtimestamp(adjusted_sell_start).strftime("%Y-%m-%d %H:%M:%S")
+    # 格式化时间显示（精确到毫秒）
+    sell_start_str = datetime.fromtimestamp(sell_start_time).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    adjusted_str = datetime.fromtimestamp(adjusted_sell_start).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
 
     log_func(f"票种开售时间: {sell_start_str}")
-    log_func(f"考虑时间偏移后: {adjusted_str}")
+    log_func(f"本地触发时间(含偏移与安全垫): {adjusted_str}")
 
     # 如果还没到开售时间，等待
     wait_seconds = adjusted_sell_start - current_time
+    warmed_up = False
 
     if wait_seconds > 0:
-        log_func(f"[状态] 等待中 - 离开售还有 {wait_seconds:.1f} 秒")
+        log_func(f"[状态] 等待中 - 离开售还有 {wait_seconds:.2f} 秒")
+        last_logged_ten = None
 
-        # 分段等待，避免长时间阻塞
+        # 分段高精度等待 + 开售前2.5秒预热TLS连接
         while wait_seconds > 0:
-            if wait_seconds > 60:
-                sleep_time = 60
-            elif wait_seconds > 10:
-                sleep_time = 10
-            else:
-                sleep_time = min(1, wait_seconds)
+            if session is not None and not warmed_up and wait_seconds <= 2.5:
+                warmed_up = True
+                try:
+                    from utils.urls import BASE_URL_WEB
+                    session.head(BASE_URL_WEB, timeout=1.5)
+                    log_func("[预热] HTTPS连接预热完成")
+                except Exception as e:
+                    log_func(f"[预热] 连接预热跳过: {e}")
+                current_time = time.time()
+                wait_seconds = adjusted_sell_start - current_time
+                if wait_seconds <= 0:
+                    break
 
-            time.sleep(sleep_time)
+            if wait_seconds > 60:
+                sleep_time = min(30.0, wait_seconds - 30.0)
+            elif wait_seconds > 10:
+                sleep_time = min(5.0, wait_seconds - 5.0)
+            elif wait_seconds > 1:
+                sleep_time = min(0.2, wait_seconds - 0.5)
+            elif wait_seconds > 0.05:
+                sleep_time = 0.01
+            else:
+                sleep_time = 0.001
+
+            time.sleep(max(0.001, sleep_time))
             current_time = time.time()
             wait_seconds = adjusted_sell_start - current_time
 
-            # 每10秒输出一次日志和状态标记
-            if wait_seconds > 0 and int(wait_seconds) % 10 == 0:
-                log_func(f"[状态] 等待中 - 还剩 {wait_seconds:.1f} 秒")
+            # 每10秒输出一次日志
+            if wait_seconds > 1:
+                ten_bucket = int(wait_seconds) // 10
+                if int(wait_seconds) % 10 == 0 and ten_bucket != last_logged_ten:
+                    last_logged_ten = ten_bucket
+                    log_func(f"[状态] 等待中 - 还剩 {wait_seconds:.1f} 秒")
 
-        log_func("[状态] 等待结束 - 开售时间到！开始抢票")
+        log_func("[状态] 等待结束 - 触发时间到！立即发包")
     else:
         log_func(f"开售时间已过 {abs(wait_seconds):.1f} 秒，立即开始抢票")
 
@@ -226,8 +249,8 @@ def presale_worker(config: dict, process_id: str):
             ticket_name = ticket_info.get("ticketName") or ticket_info.get("name", "")
             log(f"票种名称: {ticket_name}")
 
-        # 等待到开售时间
-        start_time = wait_for_sale_start(sell_start_time_ms, time_offset, log, log_file)
+        # 等待到开售时间（传入session用于开售前连接预热）
+        start_time = wait_for_sale_start(sell_start_time_ms, time_offset, log, log_file, session=session)
         burst_mode_end_time = start_time + 2  # 爆发模式持续2秒
 
         log(f"开始抢票... 前2秒使用爆发模式({burst_delay_ms}ms)，之后使用正常模式({delay_ms}ms)")
@@ -262,9 +285,11 @@ def presale_worker(config: dict, process_id: str):
                     delay = get_random_delay_ms(delay_ms)
                     mode_text = "正常模式"
 
-                log(f"[{mode_text}] 第{order_count+1}次下单，延迟: {delay*1000:.2f}ms")
-
-                time.sleep(delay)
+                if order_count == 0:
+                    log(f"[{mode_text}] 第1次下单，准点零延迟直发")
+                else:
+                    log(f"[{mode_text}] 第{order_count+1}次下单，延迟: {delay*1000:.2f}ms")
+                    time.sleep(delay)
 
                 # 检查是否需要从代理池获取新代理（预热好的代理）
                 if proxy_pool and (order_count % 5 == 0 or not session.proxies):  # 每5次请求或没有代理时，尝试获取缓存代理

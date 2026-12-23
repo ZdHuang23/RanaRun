@@ -88,7 +88,7 @@ TUI提供终端交互界面，适合习惯命令行操作的用户。
 
 ```bash
 # 启动 TUI
-python main.py
+python tui.py
 ```
 
 ### 环境要求

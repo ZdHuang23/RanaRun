@@ -6,7 +6,9 @@ environment_*.json
 __pycache__/
 *.pyc
 .resale_config.json
+resale_config.json
 presale_config.json
+config/
 
 .idea/
 logs/

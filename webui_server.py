@@ -18,8 +18,8 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  python webui_server.py                    # 默认启动，绑定 0.0.0.0:5000
-  python webui_server.py --host 127.0.0.1   # 只绑定本地地址
+  python webui_server.py                    # 默认启动，绑定 127.0.0.1:5000（仅本机访问，安全）
+  python webui_server.py --host 0.0.0.0     # 允许外部/局域网访问（公网服务器请注意安全组限制）
   python webui_server.py --port 8080        # 使用8080端口
   python webui_server.py --debug            # 调试模式
         """
@@ -27,8 +27,8 @@ def main():
 
     parser.add_argument(
         '--host',
-        default='0.0.0.0',
-        help='绑定的IP地址 (默认: 0.0.0.0，表示所有接口)'
+        default='127.0.0.1',
+        help='绑定的IP地址 (默认: 127.0.0.1，仅本机访问；如需外部访问请传 0.0.0.0)'
     )
 
     parser.add_argument(

@@ -699,10 +699,14 @@
             loadYHChatConfig();
             loadProxyConfig();
 
-            // 爆发模式切换
-            document.getElementById('presale-burst-mode').addEventListener('change', function() {
-                document.getElementById('presale-delay-group').style.display = this.checked ? 'block' : 'none';
-            });
+            // 爆发模式切换（安全判空，确保后续成功状态与提示音轮询正常注册）
+            const burstToggle = document.getElementById('presale-burst-mode');
+            const delayGroup = document.getElementById('presale-delay-group');
+            if (burstToggle && delayGroup) {
+                burstToggle.addEventListener('change', function() {
+                    delayGroup.style.display = this.checked ? 'block' : 'none';
+                });
+            }
 
             // 启动进程状态轮询，检查抢票成功
             setInterval(checkProcessSuccess, 5000);

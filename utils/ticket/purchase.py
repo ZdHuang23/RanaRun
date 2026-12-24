@@ -201,6 +201,25 @@ def submit_ticket_order_with_details(session: requests.Session, ticket_id: str, 
             console.print(f"[dim][调试] HTTP状态码: {response.status_code}[/dim]")
             console.print(f"[dim][调试] 响应摘要: {str(result)[:200]}...[/dim]")
 
+        # 检查阿里云边缘 ESA / Tengine WAF 响应头拦截（如 X-Tengine-Error: denied by http_custom）
+        resp_headers = getattr(response, "headers", None) or {}
+        tengine_err = str(resp_headers.get("X-Tengine-Error", "")).strip()
+        if response.status_code == 403 and tengine_err:
+            raw_msg = str(result.get("message") or "") if isinstance(result, dict) else ""
+            details["waf_blocked"] = True
+            details["message"] = f"[边缘WAF拦截: {tengine_err}] {raw_msg or '请求被边缘网关拒绝'}"
+            if debug_mode:
+                console.print(f"[bold red][调试] {details['message']}[/bold red]")
+            if juliang_manager.is_configured():
+                new_proxy = juliang_manager.rotate_proxy()
+                if new_proxy:
+                    session.proxies = new_proxy
+                else:
+                    time.sleep(0.6)
+            else:
+                time.sleep(1.0)
+            return False, True, False, details
+
         # 检查是否IP被风控(ACL)
         if check_ip_blocked(response, result):
             console.print("\n[bold red]⚠️ 警告：IP已被风控(ACL)！[/bold red]")

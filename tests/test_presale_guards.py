@@ -72,7 +72,22 @@ def test_purchase_403_json_and_error_classification():
     sess.post.return_value = _make_mock_response(200, {"isSuccess": False, "message": "系统繁忙，请稍候"})
     ok, retry, stop, details = submit_ticket_order_with_details(sess, "6512", "12345", debug_mode=False, count=1)
     assert (ok, retry, stop) == (False, True, False)
-    print("  [PASS] 403 (-99999) 通道拥挤正确保留业务消息，致命错误立即停机，临时繁忙错误自动继续重试。")
+
+    # 4) 阿里云边缘 WAF 拦截（403 + X-Tengine-Error: denied by http_custom） -> 明确标记 waf_blocked=True 且与源站拥挤区分
+    waf_resp = _make_mock_response(403, {"isSuccess": False, "errorCode": -99999, "message": "通道拥挤，请稍后再试"})
+    waf_resp.headers["X-Tengine-Error"] = "denied by http_custom"
+    sess.post.return_value = waf_resp
+    with patch("time.sleep"):
+        ok, retry, stop, details = submit_ticket_order_with_details(sess, "6512", "12345", debug_mode=False, count=1)
+    assert (ok, retry, stop) == (False, True, False)
+    assert details.get("waf_blocked") is True and "边缘WAF拦截" in details["message"]
+
+    # 5) 锁单成功但支付宝链接转换超时 -> 绝不影响锁单成功返回 True
+    sess.post.return_value = _make_mock_response(200, {"isSuccess": True, "result": {"orderInfo": "mock_order_sdk_str"}})
+    with patch("utils.payment.alipay_convert.requests.post", side_effect=requests.exceptions.Timeout("alipay timeout")):
+        ok, retry, stop, details = submit_ticket_order_with_details(sess, "6512", "12345", debug_mode=False, count=1)
+    assert ok is True and details["order_info"] == "mock_order_sdk_str"
+    print("  [PASS] 403源站拥挤/边缘WAF拦截精准区分，致命错误立即停机，支付宝转换超时不影响锁单成功。")
 
 
 def test_sms_login_false_positive_guard():

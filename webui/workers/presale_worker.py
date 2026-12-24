@@ -362,9 +362,10 @@ def presale_worker(config: dict, process_id: str):
                         except Exception as e:
                             log(f"[代理池] 切换代理失败: {e}")
 
-                # 检查是否需要进入猛攻模式（仅对通道拥挤触发）
+                # 检查是否需要进入猛攻模式（仅对源站通道拥挤触发，排除边缘WAF拦截）
                 message = details.get("message", "") if details else ""
-                if aggressive_mode and not in_aggressive_mode and not result:
+                is_waf_blocked = bool(details.get("waf_blocked")) if details else False
+                if aggressive_mode and not in_aggressive_mode and not result and not is_waf_blocked:
                     if "拥挤" in message:
                         in_aggressive_mode = True
                         aggressive_remaining = aggressive_count

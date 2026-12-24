@@ -64,7 +64,7 @@ class AiliPay(object):
             'Keep-Alive': 'timeout=180, max=100',
             'User-Agent': 'msp'
         }
-        response = requests.post(url, headers=headers, json=data, verify=False)
+        response = requests.post(url, headers=headers, json=data, verify=False, timeout=3)
         json_data = json.loads(response.text)
         #print(json_data)
         res_data = self.decrypt_3des(json_data['data']['params']['res_data'])

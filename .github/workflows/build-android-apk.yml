@@ -1,0 +1,55 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Signed Self-Contained APK
+        working-directory: android
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace
+          cp app/build/outputs/apk/release/app-release.apk ../RanaRun-Android.apk
+          ls -lh ../RanaRun-Android.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RanaRun-Android-APK
+          path: RanaRun-Android.apk
+
+      - name: Publish to GitHub Release (android-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view android-latest >/dev/null 2>&1; then
+            gh release upload android-latest RanaRun-Android.apk --clobber
+          else
+            gh release create android-latest RanaRun-Android.apk \
+              --title "RanaRun Android 自包含版 (自动校准 + 前台保活)" \
+              --notes "自包含原生 Android APK，支持：腾讯云NTP毫秒校准、开抢前8秒自动二次复校、2.5秒非阻塞TLS连接池预热、前台服务+WakeLock防休眠保活、抢票成功响铃震动与一键跳转ALLCPP/支付宝付款。"
+          fi
